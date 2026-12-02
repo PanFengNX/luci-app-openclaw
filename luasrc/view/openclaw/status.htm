@@ -430,6 +430,10 @@ h2.oc-title>a#content{color:inherit;text-decoration:none;min-width:0;
      注意注释里不要出现 style 标签的字面写法：预览工具按标签配对抽取正文，
      会把注释的结束符一起吃掉，页面正文整块变成注释。 -->
 <style id="oc-status-style">
+/* 「复制网关密钥」按钮更换期间置灰：与「打开控制台」的置灰观感一致。
+   规则放在本页专属块里 —— 共享块里那条只写了 #btn-open，改它会破坏十个视图
+   共享样式逐字节一致的约定。 */
+#btn-token:disabled{background:var(--oc-line);color:var(--oc-fg-mute)}
 /* 「版本升级」那两行：标签 | 版本药丸 | 提示（吃掉剩余宽度）| 按钮。
    共享块的 .oc-row-fixed>.oc-hint{grid-column:2 / -1} 会让提示跨到药丸和按钮
    脚下，与四列布局冲突，所以这里按 id 提高优先级把它钉回第 3 列。
@@ -584,6 +588,7 @@ h2.oc-title>a#content{color:inherit;text-decoration:none;min-width:0;
   <div class="oc-sub">控制台</div>
   <div class="oc-actions">
     <button id="btn-open" class="oc-btn ghost" disabled title="服务未启动">打开控制台</button>
+    <button id="btn-token" class="oc-btn ghost" type="button" title="把当前网关密钥复制到剪贴板">复制网关密钥</button>
     <span id="open-hint" class="oc-hint">服务未启动</span>
   </div>
   <div class="oc-sub">设备配对</div>
@@ -736,6 +741,7 @@ function ocBindLogTools(copyId, exportId, srcId, baseName){
 var API = {
   info: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","info")%>',
   token: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","token")%>',
+  tokenReset: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","token_reset")%>',
   versions: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","versions")%>',
   check: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","check")%>',
   install: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","install")%>',
@@ -929,6 +935,70 @@ function openControl(){
       hint.textContent = '浏览器拦截了新标签页，请允许弹窗后重试，或手动打开 ' + url;
       hint.style.display = '';
     }
+  });
+}
+
+// ── 网关密钥：复制 / 更换 ─────────────────────────────────────────────
+// 「打开控制台」靠 #token= 让控制台自动登录，前提是插件拿得到密钥。密钥由 OpenClaw
+// 密钥库托管（SecretRef）时插件读不到 —— 那是 OpenClaw 的设计：密钥库只写不读，
+// 官方读取途径又要求交互式终端。这时唯一的办法是换一个插件自己生成并记住的新密钥。
+// 更换会让旧密钥立即失效，所以必须由用户在确认框里点过才做（后端同样要求
+// confirm=1）。密钥只进剪贴板：不写 innerHTML、不进 localStorage、不进按钮文案。
+function gwTokenCopy(tok, done){
+  ocCopyText(tok, function(ok){
+    var btn = $('btn-token');
+    if (btn){
+      btn.textContent = ok ? done : '复制失败（请重试）';
+      setTimeout(function(){ btn.textContent = '复制网关密钥'; }, 2500);
+    }
+  });
+}
+
+function copyGatewayToken(){
+  var btn = $('btn-token');
+  if (!btn || btn.disabled) return;
+  post(API.token, {}, function(r){
+    var tok = (r && r.ok && typeof r.token === 'string') ? r.token : '';
+    if (tok){ gwTokenCopy(tok, '已复制'); return; }
+    var hint = $('open-hint');
+    if (r && r.net){
+      if (hint){
+        hint.textContent = '读取网关密钥失败：没有收到服务器的回应，请稍后重试。';
+        hint.style.display = '';
+      }
+      return;
+    }
+    var why = (r && typeof r.error === 'string' && r.error) ? r.error : '未知原因';
+    var msg = '没能读到当前的网关密钥：' + why
+      + '\n\n如果它由 OpenClaw 密钥库托管，插件无法读出现有的那一个，只能换成一个新的。'
+      + '\n\n换成新密钥后：'
+      + '\n· 「打开控制台」可以自动登录，不用再认证'
+      + '\n· 旧密钥立即失效 —— 正在用它连接这台网关的其它客户端（例如手机 App）需要改用新密钥'
+      + '\n\n现在换一个新密钥吗？';
+    if (!window.confirm(msg)) return;
+    btn.disabled = true;
+    var old = btn.textContent;
+    btn.textContent = '正在更换…';
+    post(API.tokenReset, { confirm: '1' }, function(r2){
+      btn.disabled = false;
+      btn.textContent = old;
+      var nt = (r2 && r2.ok && typeof r2.token === 'string') ? r2.token : '';
+      if (!nt){
+        if (hint){
+          var err = (r2 && typeof r2.error === 'string' && r2.error) ? r2.error
+            : ((r2 && r2.net) ? '没有收到服务器的回应（可能仍在处理，稍后刷新再看）' : '未知原因');
+          hint.textContent = '更换网关密钥失败：' + err;
+          hint.style.display = '';
+        }
+        return;
+      }
+      if (hint){
+        hint.textContent = '已换成新密钥并复制到剪贴板。点「打开控制台」即可自动登录'
+          + '（局域网访问第一次还需要在下面的「设备配对」里批准这台电脑）。';
+        hint.style.display = '';
+      }
+      gwTokenCopy(nt, '已复制新密钥');
+    });
   });
 }
 
@@ -2379,6 +2449,7 @@ $('btn-refresh').onclick = function(){
 };
 $('btn-devices').onclick = loadDevices;
 $('btn-open').onclick = openControl;
+$('btn-token').onclick = copyGatewayToken;
 // 只读地址框：聚焦 / 点击即全选，方便直接 Ctrl+C
 ['open-local','open-current'].forEach(function(id){
   var el = $(id);

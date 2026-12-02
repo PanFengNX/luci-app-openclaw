@@ -1264,6 +1264,10 @@ EOF
 			oc_cli config set gateway.auth.mode token >/dev/null 2>&1
 			oc_cli config set gateway.auth.token "$token" >/dev/null 2>&1
 			ilog "已生成网关 token（原本缺失）"
+			# 把这个密钥留一份 root 专属副本：OpenClaw 之后会把它迁进密钥库（只写不读），
+			# 到那时插件就只剩这份副本能用来给「打开控制台」自动登录了。
+			oc_gwtoken_remember "$token" 2>/dev/null \
+				|| ilog "WARN: 无法留存网关密钥副本，之后控制台可能无法自动登录"
 		else
 			ilog "保留已有网关凭据（$OC_CRED_STATE）"
 		fi

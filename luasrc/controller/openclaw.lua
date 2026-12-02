@@ -116,6 +116,8 @@ function index()
 	entry({"admin", "services", "openclaw", "api", "info"},      call("api_info")).leaf = true
 	-- 完整网关 token 只走这个端点（POST）；info 里只有掩码。
 	entry({"admin", "services", "openclaw", "api", "token"},     call("api_token")).leaf = true
+	-- 换一个新的网关密钥（POST + confirm=1）。会让旧密钥立即失效。
+	entry({"admin", "services", "openclaw", "api", "token_reset"}, call("api_token_reset")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "versions"},  call("api_versions")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "check"},     call("api_check")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "install"},   call("api_install")).leaf = true
@@ -1426,6 +1428,33 @@ function api_token()
 		return
 	end
 	out({ ok = true, token = tok })
+end
+
+-- 换一个新的网关密钥并把它返回给前端（前端只送去剪贴板）。
+-- 这是会让旧密钥立即失效的操作，所以比别的写操作多一道闸：
+--   * 必须 POST；
+--   * 必须显式 confirm=1 —— 前端的确认框点了「确定」才会带上，直接调接口拿不到；
+--   * 响应 no-store。
+-- run_capture 会把标准错误并进输出：失败时输出就是给用户看的原因（oc_err 写的）。
+-- 只有退出码为 0 **且**输出长得像密钥时才当成成功，错误文案不会被回当成 token。
+function api_token_reset()
+	http.header("Cache-Control", "no-store")
+	if not is_post() then
+		out({ ok = false, error = "请使用 POST 提交" })
+		return
+	end
+	if (http.formvalue("confirm") or "") ~= "1" then
+		out({ ok = false,
+			error = "需要确认：换新密钥后旧密钥立即失效，正在使用它的客户端需要改用新密钥" })
+		return
+	end
+	local ok, txt = run_capture(SH .. " token-reset")
+	local tok = util.trim(txt or "")
+	if ok and tok:match("^[%w._~+/%-=]+$") then
+		out({ ok = true, token = tok })
+		return
+	end
+	out({ ok = false, error = (tok ~= "" and tok) or "更换网关密钥失败（没有输出）" })
 end
 
 -- 口令 / 授权码的 stdin 通道：0600 私有文件 + shell 重定向，调用方负责删除。

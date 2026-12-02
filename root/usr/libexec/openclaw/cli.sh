@@ -229,7 +229,7 @@ get_port() {
 }
 
 get_token() {
-	local conf t
+	local conf t _saved
 	conf="$(oc_conf)"
 	[ -f "$conf" ] || return 0
 	t="$(oc_json_get "$conf" '$.gateway.auth.token')"
@@ -239,8 +239,21 @@ get_token() {
 	# 原样返回的后果：面板把这段 JSON 拼进 #token= URL，用户登录必然失败，
 	# 而且它会留在浏览器历史里。这里如实返回空，由前端提示「由密钥库托管」。
 	case "$t" in
-		'{'*'}') return 0 ;;
+		'{'*'}')
+			# SecretRef：那是**引用**而不是明文，密钥库里 secret 类型的值只写不读
+			# （见 lib.sh oc_gwtoken_remember 的说明），原样返回只会被前端拼进
+			# #token= 地址、留在浏览器历史里。能用的是插件自己留存的那一份。
+			_saved="$(oc_gwtoken_saved 2>/dev/null)"
+			[ -n "$_saved" ] && printf '%s' "$_saved"
+			return 0 ;;
 	esac
+	# 配置里是明文：趁现在还知道，给插件留一份 root 专属副本。OpenClaw 之后把它
+	# 迁进密钥库时，这份副本就是「打开控制台」还能自动登录的唯一依靠。
+	# 失败不影响本次返回（本次本来就拿到了明文）。
+	if [ -z "$(oc_gwtoken_saved 2>/dev/null)" ]; then
+		command -v oc_gwtoken_remember >/dev/null 2>&1 && \
+			oc_gwtoken_remember "$t" 2>/dev/null || true
+	fi
 	printf '%s' "$t"
 }
 
@@ -2309,6 +2322,17 @@ case "${1:-}" in
 	save)          cmd_save "$@" ;;
 	port)          get_port; printf '\n' ;;
 	token)         get_token; printf '\n' ;;
+	token-reset)
+		# 会改动安装目录下的文件，先过路径安全校验（与其它写操作一致）。
+		require_safe
+		# 换一个新的网关密钥并打印它。失败必须非 0 退出：控制器 run_capture 把
+		# 标准错误并进了输出，返回 0 的话错误文案会被当成密钥回给前端。
+		if oc_gwtoken_rotate; then
+			get_token; printf '\n'
+		else
+			oc_err "${OC_GWTOKEN_ERR:-更换网关密钥失败}"
+			exit 1
+		fi ;;
 	models)        shift; sh "$OC_MODELS" "$@" ;;
 	channels)      shift; sh "$OC_CHANNELS" "$@" ;;
 	selfheal-schema) cmd_selfheal_schema ;;

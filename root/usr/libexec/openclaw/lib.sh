@@ -1424,6 +1424,197 @@ oc_pty_run() {
 	return $rc
 }
 
+# ---------------------------------------------------------------- 网关密钥（插件留存的那份）
+# 为什么要有这份副本：
+#   OpenClaw 会把配置里的明文凭据迁进密钥库（配置里只剩一个 SecretRef）。密钥库里
+#   secret 类型的值是**只写不读**的 —— `openclaw secrets store get` 的帮助原话是
+#   “Read an env-kind value; secret-kind values are write-only”；官方读取途径
+#   `gateway auth-token --show` 又要求交互式终端（标准输出不是 TTY 就拒绝打印），
+#   而 LuCI 只能用管道捕获，OpenWrt 上也不一定有 script(1) 可以模拟终端。
+#   于是密钥一旦被迁走，插件就再也不知道它，「打开控制台」没法带 token 自动登录。
+#   所以趁还知道的时候留一份：目录 0700、文件 0600、root 属主，与删除密码、
+#   加密口令放在同一个 secure/ 下（oc_harden_root_paths 会把它从网关用户手里收回）。
+oc_gwtoken_file() {
+	printf '%s/secure/gateway-token' "$(oc_base_dir 2>/dev/null)"
+}
+
+oc_gwtoken_saved() {
+	# 打印插件留存的网关密钥；没有则无输出并返回 1。
+	local f
+	f="$(oc_gwtoken_file)"
+	[ -n "$f" ] && [ -s "$f" ] || return 1
+	sed -n '1p' "$f" 2>/dev/null | tr -d '\r\n'
+}
+
+oc_gwtoken_write() {
+	# oc_gwtoken_write <文件> <密钥> -> 0 表示已写入 root-only 文件。stdout 恒为空。
+	#
+	# 密钥只出现在 shell 内建命令的参数位（printf 是 busybox 的内建），不进任何
+	# 外部进程的 argv —— /proc/<pid>/cmdline 全局可读，这是本项目的安全基线。
+	# 先写 0600 的新文件再原子替换，不出现「半截密钥」的窗口；临时名带 pid，
+	# 两次并发调用各写各的，不会互相覆盖。
+	local f="$1" tok="${2:-}" dir
+	case "$tok" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac
+	[ "${#tok}" -ge 24 ] || return 1	# 官方：少于 24 字符的 token 会被安全审计告警
+	dir="$(dirname "$f")"
+	[ -n "$f" ] && [ -n "$dir" ] && [ "$dir" != "/" ] || return 1
+	(umask 077 && mkdir -p "$dir" && chmod 700 "$dir") || return 1
+	if (umask 077 && printf '%s\n' "$tok" >"$f.new.$$" && mv -f "$f.new.$$" "$f"); then
+		chmod 600 "$f" 2>/dev/null
+		chown root:root "$f" 2>/dev/null
+		return 0
+	fi
+	rm -f "$f.new.$$" 2>/dev/null
+	return 1
+}
+
+oc_gwtoken_remember() {
+	# oc_gwtoken_remember <密钥> -> 直接把一个**已经生效**的密钥记为正式副本。
+	# 只用于「配置里本来就是这个明文」「刚生成并写进了配置」这两种确定生效的情况。
+	oc_gwtoken_write "$(oc_gwtoken_file)" "$1"
+}
+
+oc_gwtoken_pending() {
+	# 「准备启用」的新密钥先放这里，配置确认写成功后才转正（见 oc_gwtoken_rotate）
+	printf '%s/secure/gateway-token.pending' "$(oc_base_dir 2>/dev/null)"
+}
+
+oc_gwtoken_drop_pending() {
+	rm -f "$(oc_gwtoken_pending)" "$(oc_gwtoken_pending).new."* 2>/dev/null
+}
+
+oc_gwtoken_forget() {
+	rm -f "$(oc_gwtoken_file)" "$(oc_gwtoken_file).new."* \
+		"$(oc_gwtoken_pending)" "$(oc_gwtoken_pending).new."* 2>/dev/null
+}
+
+oc_gwtoken_remote_linked() {
+	# -> 0 表示本机 CLI 的连接凭据 gateway.remote.token 是单独配置的、且没有另外的
+	# gateway.remote.url（即它指向的就是本机网关）。只有这种情况换密钥时要一并更新：
+	# 否则换完 auth.token，插件自己执行的 openclaw 命令会被网关拒绝。
+	# 配了 remote.url 的不动 —— 那可能是指向另一台网关的凭据。
+	local conf rt
+	conf="$(oc_conf 2>/dev/null)"
+	[ -f "$conf" ] || return 1
+	[ -z "$(oc_json_get "$conf" '$.gateway.remote.url' 2>/dev/null)" ] || return 1
+	rt="$(oc_json_get "$conf" '$.gateway.remote.token' 2>/dev/null)"
+	[ -n "$rt" ]
+}
+
+oc_gwtoken_patch_kill() {
+	# 看门狗触发后，清掉可能还挂着的 `openclaw config patch --stdin`。
+	# 按 /proc/<pid>/cmdline 逐个匹配**这条命令本身**；不用 pgrep -f openclaw ——
+	# 那个模式会连带杀掉网关和插件自己的进程（本项目的安全基线明令禁止）。
+	local p c
+	for p in /proc/[0-9]*; do
+		c="$(tr '\000' ' ' <"$p/cmdline" 2>/dev/null)" || continue
+		case "$c" in
+			*'config patch --stdin'*) kill -KILL "${p#/proc/}" 2>/dev/null ;;
+		esac
+	done
+	return 0
+}
+
+oc_gwtoken_push() {
+	# oc_gwtoken_push <密钥> -> 0 表示已写进 OpenClaw 配置。密钥只经标准输入传递。
+	#
+	# 用官方的 `openclaw config patch --stdin`：从标准输入读一个 JSON 对象，对象
+	# 递归合并，**整份配置校验通过后才落盘**（官方文档 Write safety：校验失败则
+	# 现有配置原样保留）。不直接改 openclaw.json，也不把密钥放进 `config set`
+	# 的参数位或 --batch-json。
+	# gateway.auth.mode 一并写成 token：官方说明「认证模式不变时密钥轮换会热生效，
+	# 模式变化才需要重启」，显式写死模式是为了保证这个前提成立。
+	# token 的字符集已在 oc_gwtoken_write 里限定，直接拼进 JSON 字符串是安全的。
+	#
+	# **不能**用 oc_as_user_timeout 来套超时：没有 timeout 命令的设备上，它的包装
+	# 脚本会把命令放进后台（"$@" &），而后台进程的标准输入是 /dev/null，
+	# `--stdin` 读到的是空输入 —— 真机（2026-12-02，iStoreOS 25.12.6）正是这种情况。
+	# 这里改成：整条管道放后台，由外层看门狗到点终止。管道右侧的标准输入来自
+	# 管道本身，su -c 原样透传，中间没有任何会吞掉标准输入的环节。
+	local tok="$1" patch pid wp rc
+	patch="{\"gateway\":{\"auth\":{\"mode\":\"token\",\"token\":\"$tok\"}"
+	if oc_gwtoken_remote_linked; then
+		patch="$patch,\"remote\":{\"token\":\"$tok\"}"
+	fi
+	patch="$patch}}"
+	# 先取默认值再校验。只写 case 而不赋值的话，变量未设置时依然是空，
+	# 看门狗里的 sleep "" 会立刻返回，把刚起来的管道当场杀掉。
+	OC_GWTOKEN_PUSH_TIMEOUT="${OC_GWTOKEN_PUSH_TIMEOUT:-120}"
+	case "$OC_GWTOKEN_PUSH_TIMEOUT" in ''|*[!0-9]*|0) OC_GWTOKEN_PUSH_TIMEOUT=120 ;; esac
+	( printf '%s\n' "$patch" | oc_as_user env HOME="$(oc_home_dir)" \
+		TMPDIR="$(oc_base_dir)/tmp" PATH="$(oc_node_dir)/bin:$(oc_oc_dir)/bin:$PATH" \
+		"$(oc_oc_bin)" config patch --stdin ) >/dev/null 2>&1 &
+	pid=$!
+	( sleep "$OC_GWTOKEN_PUSH_TIMEOUT"; kill -TERM "$pid" 2>/dev/null; \
+		oc_gwtoken_patch_kill ) >/dev/null 2>&1 &
+	wp=$!
+	rc=0
+	wait "$pid" 2>/dev/null || rc=$?
+	kill "$wp" 2>/dev/null
+	wait "$wp" 2>/dev/null
+	return "$rc"
+}
+
+oc_gwtoken_rotate() {
+	# 换一个新的网关密钥。stdout 恒为空；失败原因在 OC_GWTOKEN_ERR。
+	#
+	# 这会让旧密钥立即失效，只能由用户明确确认后触发（控制器的 api_token_reset
+	# 要求 POST + confirm=1）。官方轮换清单：生成并设置新密钥 -> 更新各客户端 ->
+	# 确认旧密钥已不可用。
+	#
+	# 两阶段，正式副本里永远是「已经确认生效」的密钥：
+	#   1) 新密钥写进暂存文件（gateway-token.pending）；
+	#   2) 写 OpenClaw 配置；
+	#   3) 配置写成功了，才把暂存文件转正为正式副本。
+	# 如果反过来「先存正式副本、再改配置」，进程恰好死在两步之间时，副本里是一个
+	# 还没生效的密钥 —— 而读取接口因为它非空就不再进入更换流程，从此卡死。
+	# 第 2 步失败时只清暂存、不动正式副本，所以也不需要「把副本恢复成旧值」。
+	OC_GWTOKEN_ERR=""
+	local tok old bin conf mode
+	bin="$(oc_oc_bin 2>/dev/null)"
+	if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+		OC_GWTOKEN_ERR="OpenClaw 未安装"
+		return 1
+	fi
+	conf="$(oc_conf 2>/dev/null)"
+	if [ ! -f "$conf" ]; then
+		OC_GWTOKEN_ERR="找不到 OpenClaw 配置文件"
+		return 1
+	fi
+	# 只在网关本来就是「密钥认证」时才换。用户如果配的是密码认证或别的模式，
+	# 这里把模式改成 token 就等于悄悄换掉了他的登录方式 —— 拒绝并说明原因。
+	# 空值按 token 处理：OpenClaw 的默认认证模式就是 token。
+	mode="$(oc_json_get "$conf" '$.gateway.auth.mode' 2>/dev/null)"
+	case "$mode" in
+		''|token) ;;
+		*)
+			OC_GWTOKEN_ERR="当前网关的认证模式是 ${mode}，不是密钥认证；为了不改变现有的登录方式，没有更换密钥"
+			return 1 ;;
+	esac
+	tok="$(oc_rand_hex)"
+	case "$tok" in ''|*[!0-9a-f]*)
+		OC_GWTOKEN_ERR="无法生成安全随机密钥（随机源不可用）"
+		return 1 ;;
+	esac
+	# 上次更换中途被打断可能留下暂存文件：它对应的密钥不一定生效过，直接丢弃。
+	oc_gwtoken_drop_pending
+	if ! oc_gwtoken_write "$(oc_gwtoken_pending)" "$tok"; then
+		OC_GWTOKEN_ERR="无法保存密钥副本（$(oc_gwtoken_file 2>/dev/null)）"
+		return 1
+	fi
+	if ! oc_gwtoken_push "$tok"; then
+		oc_gwtoken_drop_pending
+		OC_GWTOKEN_ERR="写入 OpenClaw 配置失败（配置校验未通过，或网关用户无法写配置文件）。如果刚才等了很久才失败，网关密钥可能其实已经变了 —— 再点一次「复制网关密钥」并确认更换即可恢复"
+		return 1
+	fi
+	if ! mv -f "$(oc_gwtoken_pending)" "$(oc_gwtoken_file)"; then
+		OC_GWTOKEN_ERR="新密钥已经写进 OpenClaw 配置，但插件没能保存它的副本（$(oc_gwtoken_file 2>/dev/null)）；请检查目录权限后重新更换一次"
+		return 1
+	fi
+	chmod 600 "$(oc_gwtoken_file)" 2>/dev/null
+	return 0
+}
+
 # ---------------------------------------------------------------- 删除密码
 # 删除备份（本地 / 云端）前的二次确认密码。与「加密口令」完全独立：
 #   * 加密口令用于解密备份内容，必须能还原成原文，所以只能明文存 0600 文件；

@@ -426,6 +426,19 @@ else
 	skip "缺少 tools/tests/upgrade-strategy.sh"
 fi
 
+head_ "7e32. 首页复制/更换网关密钥（留存副本、只经标准输入写配置、确认后才更换）"
+if [ -f tools/tests/gateway-token.sh ]; then
+	if out="$(sh tools/tests/gateway-token.sh 2>&1)"; then
+		printf '%s\n' "$out" | tail -1 | sed 's/^/    /'
+		ok "gateway-token.sh 全部断言通过"
+	else
+		bad "gateway-token.sh 有失败断言"
+		printf '%s\n' "$out" | grep -E 'FAIL|共 ' | sed 's/^/        /'
+	fi
+else
+	skip "缺少 tools/tests/gateway-token.sh"
+fi
+
 head_ "7e2f. 云端删除不可用时不显示删除按钮（能力判定）"
 if [ -f tools/tests/cloud-del-capability.sh ]; then
 	if out="$(sh tools/tests/cloud-del-capability.sh 2>&1)"; then
