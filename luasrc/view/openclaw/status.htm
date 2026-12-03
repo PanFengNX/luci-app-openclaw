@@ -859,21 +859,25 @@ function validPort(p){
   return (n >= 1 && n <= 65535) ? String(n) : '';
 }
 
-// 目标 URL 固定由本函数拼出（scheme 是字面量），仍保留 http(s) 校验作为最后一道闸。
-function controlUrl(port){
+// 目标 URL 固定由本函数拼出（scheme 只在 http / https 两个字面量里选），
+// 仍保留 http(s) 校验作为最后一道闸。
+// tls 来自后端 info.tls（配置 gateway.tls.enabled）：网关启用 TLS 后监听的是
+// HTTPS/WSS，再用 http:// 打开只会得到浏览器的「连接已重置」。
+function controlUrl(port, tls){
   var p = validPort(port);
   if (!p) return '';
-  var url = 'http://' + browserHost() + ':' + p + '/';
+  var url = (tls === true ? 'https://' : 'http://') + browserHost() + ':' + p + '/';
   return /^https?:\/\//i.test(url) ? url : '';
 }
+function schemeOf(d){ return (d && d.tls === true) ? 'https://' : 'http://'; }
 
 // 统一渲染按钮状态与两个可复制地址；可安全重复调用。
 function renderOpen(){
   var d = state.info || {};
   var running = d.status === 'running';
   var port = validPort(d.port);
-  var local = (running && port) ? 'http://127.0.0.1:' + port + '/' : '';
-  var cur   = (running && port) ? controlUrl(port) : '';
+  var local = (running && port) ? schemeOf(d) + '127.0.0.1:' + port + '/' : '';
+  var cur   = (running && port) ? controlUrl(port, d.tls) : '';
   var le = $('open-local'), ce = $('open-current');
   if (le) le.value = local;                   // 服务端数据只进 value，不拼 innerHTML
   if (ce) ce.value = cur;
@@ -890,12 +894,17 @@ function renderOpen(){
     // 有效时清空并隐藏），于是那句提示永远看不到。
     // 现在按"最该说的那句话"优先级取一条：
     //   端口无效 > 端口未应答 > 服务未启动 > 无提示
+    //   端口无效 > 端口未应答 > 服务未启动 > HTTPS 提示 > 无提示
     var msg = '';
     if (!cur) msg = running ? '端口无效，无法打开' : '服务未启动';
     else if (running && d.reachable === false){
       msg = '进程在运行，但网关端口暂无应答：通常是在做 schema 迁移或插件'
           + '初始化（等 10-30 秒再刷新），也可能是启动失败 —— 可查看「日志」，'
           + '或点「一键修复」。';
+    }
+    else if (running && d.tls === true){
+      msg = '网关已启用 HTTPS（gateway.tls，自签名证书）：首次打开时浏览器会提示'
+          + '证书不受信任，选择「继续前往」即可；地址以 https:// 开头。';
     }
     hint.textContent = msg;
     hint.style.display = msg ? '' : 'none';
@@ -910,7 +919,7 @@ function renderOpen(){
 function openControl(){
   var d = state.info || {};
   if (d.status !== 'running') return;
-  var url = controlUrl(d.port);
+  var url = controlUrl(d.port, d.tls);
   if (!url) return;                           // 端口无效时按钮本就置灰
   var w = null;
   try { w = window.open('about:blank', '_blank'); } catch(e){ w = null; }
@@ -922,7 +931,7 @@ function openControl(){
       // 两种情况都到这里：token 由密钥库托管（SecretRef，取不出明文），
       // 或者读取失败。前者是正常状态，不是错误 —— 说清区别，别让用户以为坏了。
       hint.textContent = '网关 token 由密钥库托管（不可导出），已打开不带 token 的地址；'
-        + '请在页面上用配对码登录，或在本机直接用 http://127.0.0.1:'
+        + '请在页面上用配对码登录，或在本机直接用 ' + schemeOf(d) + '127.0.0.1:'
         + (d.port || '18789') + '/ 访问。';
       hint.style.display = '';
     }

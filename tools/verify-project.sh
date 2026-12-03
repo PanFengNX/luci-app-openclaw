@@ -439,6 +439,19 @@ else
 	skip "缺少 tools/tests/gateway-token.sh"
 fi
 
+head_ "7e33. 网关启用 HTTPS（gateway.tls）：探测 / 地址 / 等网关起来都按协议走"
+if [ -f tools/tests/gateway-tls.sh ]; then
+	if out="$(sh tools/tests/gateway-tls.sh 2>&1)"; then
+		printf '%s\\n' "$out" | tail -1 | sed 's/^/    /'
+		ok "gateway-tls.sh 全部断言通过"
+	else
+		bad "gateway-tls.sh 有失败断言"
+		printf '%s\\n' "$out" | grep -E 'FAIL|共 ' | sed 's/^/        /'
+	fi
+else
+	skip "缺少 tools/tests/gateway-tls.sh"
+fi
+
 head_ "7e2f. 云端删除不可用时不显示删除按钮（能力判定）"
 if [ -f tools/tests/cloud-del-capability.sh ]; then
 	if out="$(sh tools/tests/cloud-del-capability.sh 2>&1)"; then

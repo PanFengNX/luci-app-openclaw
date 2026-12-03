@@ -1377,9 +1377,10 @@ svc_wait_running() {
 			# 进程有了，再看端口。网关初始化要几十秒，这里不再额外加超时，
 			# 由外层 120 秒总上限兜住。
 			if command -v curl >/dev/null 2>&1; then
-				if curl -s -o /dev/null --connect-timeout 1 --max-time 2 \
-					-w '%{http_code}' "http://127.0.0.1:${port}/" 2>/dev/null \
-					| grep -qE '^[23]'; then   # 2xx/3xx 都算应答；连不上时 curl 输出 000
+				# 判据与状态页同一套（oc_http_answers）：任意 HTTP 状态码都算起来，
+				# 两种协议都试。原先只认 2xx/3xx 且只探明文：网关启用了 gateway.tls
+				# （2026.12）或 / 需要鉴权时，这里会白等满 120 秒再判「没起来」。
+				if oc_http_answers "$port" loopback; then
 					return 0
 				fi
 			else

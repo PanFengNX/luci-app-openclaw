@@ -2047,19 +2047,66 @@ oc_http_answers() {
 	#
 	# 主机顺序与状态页一致（bind=lan/auto 时先 LAN IP 再回环）：网关的 bind
 	# 可能来自 openclaw.json 只监听 LAN，回环探测会失败。
-	local port="$1" bind="${2:-lan}" code host path
+	#
+	# 协议跟着配置走：OpenClaw 2026.12 的 gateway.tls.enabled=true 会让端口变成
+	# HTTPS/WSS 监听，明文 http:// 探测拿不到任何状态码（curl 000），而网关
+	# 其实好好的 —— 真机上 gateway health 是 OK，状态页却报「端口未应答」。
+	# 先按配置里的协议探，再拿另一种协议兜底（刚切换、配置与实际不一致时
+	# 也能判对）。连不上时每次 curl 很快就被 RST，多试一种协议不拖慢页面。
+	local port="$1" bind="${2:-lan}" code host path scheme
 	case "$port" in ''|*[!0-9]*) return 1 ;; esac
 	command -v curl >/dev/null 2>&1 || return 1
-	for host in $(oc_probe_hosts_plain "$bind"); do
-		for path in /healthz /; do
-			code="$(curl -s -o /dev/null --connect-timeout 1 --max-time 2 \
-				-w '%{http_code}' "http://${host}:${port}${path}" 2>/dev/null)"
-			case "$code" in
-				[1-5][0-9][0-9]) return 0 ;;
-			esac
+	for scheme in $(oc_gateway_schemes); do
+		for host in $(oc_probe_hosts_plain "$bind"); do
+			for path in /healthz /; do
+				code="$(oc_curl_status "$scheme" "$host" "$port" "$path")"
+				case "$code" in
+					[1-5][0-9][0-9]) return 0 ;;
+				esac
+			done
 		done
 	done
 	return 1
+}
+
+oc_gateway_tls() {
+	# oc_gateway_tls -> 0 配置里启用了 gateway.tls（网关监听 HTTPS/WSS）
+	#
+	# 只读配置文件，不起 node：这个函数在状态轮询路径上。
+	# 读不到配置、没有 jsonfilter、或值不是 true，一律按「没启用」处理 ——
+	# 探测那边还有另一种协议兜底，判错的代价只是多一次很快失败的 curl。
+	local conf v
+	conf="$(oc_conf 2>/dev/null)"
+	[ -n "$conf" ] && [ -f "$conf" ] || return 1
+	v="$(oc_json_get "$conf" '$.gateway.tls.enabled' 2>/dev/null | head -n1)"
+	[ "$v" = "true" ]
+}
+
+oc_gateway_scheme() {
+	# oc_gateway_scheme -> https | http（给界面上拼控制台地址用）
+	if oc_gateway_tls; then printf 'https'; else printf 'http'; fi
+}
+
+oc_gateway_schemes() {
+	# oc_gateway_schemes -> 依次尝试的协议（每行一个）
+	if oc_gateway_tls; then printf 'https\nhttp\n'; else printf 'http\nhttps\n'; fi
+}
+
+oc_curl_status() {
+	# oc_curl_status <scheme> <host> <port> <path> -> HTTP 状态码（连不上是 000）
+	#
+	# https 加 -k：gateway.tls.autoGenerate 生成的是自签名证书，过不了校验。
+	# 这里只是本机探活，不发送任何凭据，不校验证书不会泄露什么。
+	local scheme="$1" host="$2" port="$3" path="$4"
+	case "$port" in ''|*[!0-9]*) printf '000'; return 1 ;; esac
+	case "$scheme" in
+		https)
+			curl -sk -o /dev/null --connect-timeout 1 --max-time 2 \
+				-w '%{http_code}' "https://${host}:${port}${path}" 2>/dev/null ;;
+		*)
+			curl -s -o /dev/null --connect-timeout 1 --max-time 2 \
+				-w '%{http_code}' "http://${host}:${port}${path}" 2>/dev/null ;;
+	esac
 }
 
 oc_probe_hosts_plain() {

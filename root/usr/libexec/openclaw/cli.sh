@@ -581,14 +581,18 @@ oc_gateway_reachable() {
 		return $?
 	fi
 	# 兜底（lib.sh 版本过旧时）：至少把 401/403 也算作在监听。
-	local code host
+	# 协议同样两种都试：网关启用了 gateway.tls 时只有 https 应答。
+	local code host scheme schemes
 	command -v curl >/dev/null 2>&1 || return 1
-	for host in $(oc_probe_hosts "$bind"); do
-		code="$(curl -s -o /dev/null --connect-timeout 1 --max-time 2 \
-			-w '%{http_code}' "http://${host}:${port}/" 2>/dev/null)"
-		case "$code" in
-			[1-5][0-9][0-9]) return 0 ;;
-		esac
+	schemes="http https"
+	command -v oc_gateway_schemes >/dev/null 2>&1 && schemes="$(oc_gateway_schemes)"
+	for scheme in $schemes; do
+		for host in $(oc_probe_hosts "$bind"); do
+			code="$(oc_curl_status "$scheme" "$host" "$port" "/" 2>/dev/null)"
+			case "$code" in
+				[1-5][0-9][0-9]) return 0 ;;
+			esac
+		done
 	done
 	return 1
 }
@@ -642,7 +646,7 @@ cmd_info() {
 		fi
 		nver="$(oc_timeout 10 "$(oc_node_bin)" -v 2>/dev/null)"
 	fi
-	printf '{"status":"%s","installed":%s,"reachable":%s,"port":"%s","token":"%s","openclaw":"%s","node":"%s","node_mode":"%s","base_dir":"%s","openclaw_dir":"%s","oc_dir_custom":%s,"home":"%s","free_mb":"%s","arch":"%s","musl":%s,"bind":"%s","node_mirror":"%s","enabled":%s,"core_dumps":%s,"url":"http://%s:%s/"}\n' \
+	printf '{"status":"%s","installed":%s,"reachable":%s,"port":"%s","token":"%s","openclaw":"%s","node":"%s","node_mode":"%s","base_dir":"%s","openclaw_dir":"%s","oc_dir_custom":%s,"home":"%s","free_mb":"%s","arch":"%s","musl":%s,"bind":"%s","node_mirror":"%s","enabled":%s,"core_dumps":%s,"tls":%s,"url":"%s://%s:%s/"}\n' \
 		"$st" \
 		"$(installed && echo true || echo false)" \
 		"$(_reachable_flag)" \
@@ -657,6 +661,8 @@ cmd_info() {
 		"$(oc_json_str "$(uci_get main.node_mirror '')")" \
 		"$(uci_get main.enabled 0)" \
 		"$(uci_get main.core_dumps 0)" \
+		"$(oc_gateway_tls 2>/dev/null && echo true || echo false)" \
+		"$(oc_json_str "$(oc_gateway_scheme)")" \
 		"$(oc_json_str "$(uci -q get network.lan.ipaddr 2>/dev/null || echo 127.0.0.1)")" \
 		"$(oc_json_str "$port")"
 }
@@ -996,6 +1002,7 @@ cmd_snapshot() {
 	printf '"state":"%s"' "$(running && echo running || echo stopped)"
 	printf ',"installed":%s' "$(installed && echo true || echo false)"
 	printf ',"reachable":%s' "$(_reachable_flag)"
+	printf ',"tls":%s' "$(oc_gateway_tls 2>/dev/null && echo true || echo false)"
 	printf ',"port":"%s"' "$(oc_json_str "$port")"
 	printf ',"openclaw":"%s"' "$(oc_json_str "$(oc_oc_bin 2>/dev/null)")"
 	printf '}'
