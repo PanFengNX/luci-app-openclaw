@@ -173,6 +173,7 @@ function index()
 	entry({"admin", "services", "openclaw", "api", "cloud_install_poll"}, call("api_cloud_install_poll")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "cloud_login_url"},  call("api_cloud_login_url")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "cloud_login_code"}, call("api_cloud_login_code")).leaf = true
+	entry({"admin", "services", "openclaw", "api", "cloud_login"},      call("api_cloud_login")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "cloud_logout"}, call("api_cloud_logout")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "cloud_backup_bg"}, call("api_cloud_backup_bg")).leaf = true
 	entry({"admin", "services", "openclaw", "api", "cloud_backup_poll"}, call("api_cloud_backup_poll")).leaf = true
@@ -1593,7 +1594,25 @@ function api_cloud_install_poll()
 end
 
 function api_cloud_login_url()
+	-- 旧流程（bdpan < 3.9.0）：取授权链接。新组件请走 api_cloud_login。
 	cloud_reply(cloud_exec("login-url"))
+end
+
+-- 登录百度网盘（bdpan >= 3.9.0 的统一授权入口）。
+-- confirm=0：复用凭据 / 领取已在网页上完成的授权；confirm=1：用户已确认安全须知，
+-- 申请授权入口。带 --auth-confirmed 的调用只在 confirm=1 时发生 —— 「同意安全须知」
+-- 必须是用户在页面上明确点出来的，后端不替用户确认。
+function api_cloud_login()
+	if not is_post() then
+		out({ ok = false, error = "请使用 POST 提交（会发起百度网盘授权）" })
+		return
+	end
+	local confirm = http.formvalue("confirm") or "0"
+	if confirm ~= "0" and confirm ~= "1" then
+		out({ ok = false, error = "confirm 只能是 0 或 1" })
+		return
+	end
+	cloud_reply(cloud_exec("login " .. confirm))
 end
 
 function api_cloud_login_code()

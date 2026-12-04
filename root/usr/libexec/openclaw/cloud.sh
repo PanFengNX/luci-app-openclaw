@@ -466,10 +466,11 @@ cloud_run() {
 
 # ---------------------------------------------------------------- json parsing
 cloud_json_scalar() {
-	# cloud_json_scalar <file> <key> -> 第一个同名键的标量值（字符串已解转义）
-	# 只做只读解析，不关心层级；调用方给的都是足够独特的键名。
+	# cloud_json_scalar <file> <key> [depth] -> 第一个同名键的标量值（字符串已解转义）
+	# depth 省略时为 1（顶层）。bdpan 3.9.0 的登录结果是 {"code":0,"data":{"status":…}}，
+	# status / auth_url 在第 2 层，要显式给 2 —— 同名键可能出现在别的层级里。
 	[ -f "$1" ] || return 0
-	awk -v key="$2" '
+	awk -v key="$2" -v wantd="${3:-1}" '
 	function h2d(h,   i,c,v,ch) {
 		v = 0
 		h = tolower(h)
@@ -524,7 +525,7 @@ cloud_json_scalar() {
 			if (c == "\"") { instr = 1; buf = ""; continue }
 			if (c == "{" || c == "[") { depth++; continue }
 			if (c == "}" || c == "]") { depth--; continue }
-			if (c == ":" && depth == 1 && last == key) { want = 1; val = "" }
+			if (c == ":" && depth == wantd && last == key) { want = 1; val = "" }
 		}
 		return ""
 	}
@@ -2362,10 +2363,15 @@ cloud_login_err() {
 	' ${1:+"$1"} 2>/dev/null | cloud_redact | oc_cut_utf8 500
 }
 
-cmd_login_url() {
-	local bin tmp rc out url
-
-	bin="$(cloud_bin_ready)" || cloud_fail "请先安装网盘组件"
+cloud_login_url_get() {
+	# cloud_login_url_get <bdpan> -> 旧流程的授权链接（失败时 cloud_fail）
+	#
+	# 只用于还不支持统一授权入口的老版本 bdpan（< 3.9.0）。
+	#
+	# 结果放进 CLOUD_LOGIN_URL，不往 stdout 打印：调用方不能把它放进 $(...)，
+	# 否则 cloud_fail 输出的那段 JSON 会被当成「链接」嵌进结果里。
+	local bin="$1" tmp rc out url
+	CLOUD_LOGIN_URL=""
 	tmp="$OC_RUNDIR/cloud-loginurl.$$"
 	rm -f "$tmp" 2>/dev/null
 	# --accept-disclaimer 在前，--get-auth-url 在后（探测结果决定前者是否出现）
@@ -2381,7 +2387,106 @@ cmd_login_url() {
 		cloud_fail "无法获取授权链接（rc=$rc）：${out:-无输出}"
 	fi
 	oc_safe_url "$url" || cloud_fail "授权链接格式异常：$url"
-	printf '{"ok":true,"url":"%s"}\n' "$(jstr "$url")"
+	CLOUD_LOGIN_URL="$url"
+}
+
+cmd_login_url() {
+	local bin
+	bin="$(cloud_bin_ready)" || cloud_fail "请先安装网盘组件"
+	cloud_login_url_get "$bin"
+	printf '{"ok":true,"url":"%s"}\n' "$(jstr "$CLOUD_LOGIN_URL")"
+}
+
+cloud_unified_auth() {
+	# cloud_unified_auth <bin> -> 0 表示这个 bdpan 支持「统一授权入口」（>= 3.9.0）
+	#
+	# 3.9.0 起登录流程整个换了，不再有 --get-auth-url / --set-code，而是：
+	#   bdpan login --json --no-check-update --skill-name baidu-drive \
+	#           --skill-version 1.7.8 --auth-flow cli [--auth-confirmed]
+	# 结果用 data.status 表达。用旧方式调用它会直接拒绝（真机原文）：
+	#   Error: ⚠️ Skill 版本提示 … 当前使用的是旧版百度网盘 Skill，授权流程已升级。
+	# 判据与官方 scripts/login.sh 相同：`login --help` 的用法里列出了 --auth-flow。
+	# 不看退出码：Go 的 flag 包在 -h 时可能以 2 退出，只认输出里有没有这个参数。
+	local bin="$1" tmp
+	tmp="$OC_RUNDIR/cloud-loginhelp.$$"
+	rm -f "$tmp" 2>/dev/null
+	cloud_run 20 "$bin" login --help --no-check-update >"$tmp" 2>&1 </dev/null
+	if [ -s "$tmp" ] && cloud_login_has_flag "$tmp" "--auth-flow"; then
+		rm -f "$tmp" 2>/dev/null
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null
+	return 1
+}
+
+cmd_login() {
+	# cmd_login [confirm]
+	#
+	#   confirm=0（默认）：复用已有凭据，或领取「已经在网页上授权过」的那一次；
+	#                     都没有时返回 confirmation_required。
+	#   confirm=1：用户已在页面上确认安全须知，带上 --auth-confirmed 去申请新的授权入口。
+	#
+	# 三种结果都走 ok:true，用 state 区分（前端按 state 决定下一步）：
+	#   authenticated          已登录（user 尽量带上）
+	#   confirmation_required  需要先确认安全须知（message 是 CLI 给的须知原文）
+	#   authorization_required 需要打开授权链接（url + message）
+	# 老版本组件走旧流程：state=legacy + url，页面继续用「授权码」那一步。
+	#
+	# 这次操作会改变 status 的字段（登录态 / 用户名），让状态缓存立即失效，
+	# 否则页面会拿旧结论显示最多 TTL 秒。
+	clock_status_cache_drop
+	local confirm="${1:-0}" bin tmp rc out status url msg user
+
+	case "$confirm" in
+		0|1) ;;
+		*) cloud_fail "confirm 只能是 0 或 1" ;;
+	esac
+	bin="$(cloud_bin_ready)" || cloud_fail "请先安装网盘组件"
+
+	if ! cloud_unified_auth "$bin"; then
+		cloud_login_url_get "$bin"
+		printf '{"ok":true,"state":"legacy","url":"%s"}\n' "$(jstr "$CLOUD_LOGIN_URL")"
+		return 0
+	fi
+
+	tmp="$OC_RUNDIR/cloud-login.$$"
+	rm -f "$tmp" 2>/dev/null
+	# 参数全是脚本内的常量；没有任何用户输入进入这条命令行。
+	set -- login --json --no-check-update --skill-name baidu-drive --skill-version 1.7.8 --auth-flow cli
+	[ "$confirm" = "1" ] && set -- "$@" --auth-confirmed
+	cloud_run 60 "$bin" "$@" >"$tmp" 2>&1 </dev/null
+	rc=$?
+	status="$(cloud_json_scalar "$tmp" status 2)"
+	case "$status" in
+		confirmation_required)
+			msg="$(cloud_json_scalar "$tmp" message 2)"
+			rm -f "$tmp" 2>/dev/null
+			printf '{"ok":true,"state":"confirmation_required","message":"%s"}\n' "$(jstr "${msg:-请先确认百度网盘的安全须知}")"
+			return 0 ;;
+		authorization_required)
+			url="$(cloud_json_scalar "$tmp" auth_url 2)"
+			msg="$(cloud_json_scalar "$tmp" message 2)"
+			rm -f "$tmp" 2>/dev/null
+			# 授权链接只认百度自己的域名：它来自组件输出，不该把用户带到别处。
+			case "$url" in
+				https://pan.baidu.com/*|https://*.baidu.com/*|http://pan.baidu.com/*) ;;
+				*) cloud_fail "组件返回的授权链接不是百度网盘地址，已拒绝打开：${url:-（空）}" ;;
+			esac
+			oc_safe_url "$url" || cloud_fail "授权链接格式异常：$url"
+			printf '{"ok":true,"state":"authorization_required","url":"%s","message":"%s"}\n' \
+				"$(jstr "$url")" "$(jstr "${msg:-}")"
+			return 0 ;;
+		authenticated)
+			rm -f "$tmp" 2>/dev/null
+			user="$(cloud_whoami_user "$bin")"
+			printf '{"ok":true,"state":"authenticated","user":"%s"}\n' "$(jstr "$user")"
+			return 0 ;;
+	esac
+
+	out="$(cloud_login_err "$tmp")"
+	rm -f "$tmp" 2>/dev/null
+	# upgrade_required 等其它状态，以及根本没有 JSON 的失败，都如实带出原因。
+	cloud_fail "登录失败（rc=$rc，状态 ${status:-未知}）：${out:-无输出}"
 }
 
 cloud_whoami_user() {
@@ -2424,6 +2529,11 @@ cmd_login_code() {
 	fi
 
 	bin="$(cloud_bin_ready)" || cloud_fail "请先安装网盘组件"
+	# 3.9.0 起没有授权码这一步了。到这里说明页面是旧的（或用户手填了码），
+	# 把人引到新的流程上，而不是把 CLI 的「Skill 版本提示」原样甩出来。
+	if cloud_unified_auth "$bin"; then
+		cloud_fail "当前网盘组件已不需要授权码：请点「登录百度网盘」，在打开的页面完成授权后，回到这里点「我已完成授权」"
+	fi
 	tmp="$OC_RUNDIR/cloud-logincode.$$"
 	rm -f "$tmp" 2>/dev/null
 	# 与 login-url 走同一个入口：参数探测 + 被拒时去掉重试一次。
@@ -2611,6 +2721,13 @@ EOF
 	rc=$?
 	if [ "$rc" -ne 0 ]; then
 		err="$(cloud_tail_err "$tmp" 8)"
+		# 未登录 / 授权失效时上传根本没开始：远端没有残留可删，也不该去跑
+		# 删除接口（它同样会被拒，只会多出一条「未能删除远端残留」的误导）。
+		if cloud_auth_required "$(cat "$tmp" 2>/dev/null)"; then
+			rm -f "$tmp" 2>/dev/null
+			cloud_tmp_cleanup
+			cloud_fail "$(cloud_auth_required_text)"
+		fi
 		rm -f "$tmp" 2>/dev/null
 		# 失败/超时后必须清掉远端半截对象，否则它会冒充"最新一份备份"，
 		# 轮转还会因此删掉真正可用的旧备份。
@@ -2689,10 +2806,34 @@ cloud_ls_empty_state() {
 	return 1
 }
 
+cloud_auth_required() {
+	# cloud_auth_required <text> -> 0 表示 bdpan 在要求「先确认安全须知」或「先打开授权链接」
+	#
+	# bdpan 3.9.0 起，未登录时**业务命令**（ls / upload / mkdir …）不再只是报
+	# 「未登录」，而是返回一个授权状态（rc=1）：
+	#   {"code":2,"data":{"status":"confirmation_required","message":"授权前请先确认安全须知…"}}
+	# 或 status=authorization_required（data.auth_url 是授权链接）。
+	# 这两个状态都意味着「这件事没做」，绝不能当成普通失败去重试、去删远端残留。
+	case "$1" in
+		*confirmation_required*|*authorization_required*) return 0 ;;
+	esac
+	return 1
+}
+
+cloud_auth_required_text() {
+	# cloud_auth_required_text -> 给人看的一句话（cloud_auth_required 为真时用）
+	printf '%s' "百度网盘未登录或授权已失效：请先到备份页「第二步」重新登录，再执行这个操作"
+}
+
 cloud_ls_not_logged_in() {
 	# cloud_ls_not_logged_in <output> -> 0 表示未登录 / 需要登录
+	#
+	# 后两个模式是 bdpan 3.9.0 的授权状态（见 cloud_auth_required）。这里直接写出来、
+	# 不去调用 cloud_auth_required：回归会把单个函数抽出来单独跑，函数之间互相
+	# 调用会让抽出来的那份缺依赖。
 	case "$1" in
 		*未登录*|*没有登录*|*请先登录*|*请登录*|*"not logged"*|*"login required"*|*"not login"*) return 0 ;;
+		*confirmation_required*|*authorization_required*) return 0 ;;
 	esac
 	return 1
 }
@@ -5108,6 +5249,7 @@ case "${1:-}" in
 	cli-check)   cmd_cli_check ;;
 	cli-update)  shift; cmd_cli_update "$@" ;;
 	login-url)   cmd_login_url ;;
+	login)       shift; cmd_login "$@" ;;
 	login-code)  shift; cmd_login_code "$@" ;;
 	logout)      cmd_logout ;;
 	upload)      shift; cmd_upload "$@" ;;

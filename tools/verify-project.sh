@@ -452,6 +452,19 @@ else
 	skip "缺少 tools/tests/gateway-tls.sh"
 fi
 
+head_ "7e34. 百度网盘 3.9.0 统一授权入口：登录三步 / 业务命令的授权状态 / 旧版组件兼容"
+if [ -f tools/tests/cloud-auth.sh ]; then
+	if out="$(sh tools/tests/cloud-auth.sh 2>&1)"; then
+		printf '%s\\n' "$out" | tail -1 | sed 's/^/    /'
+		ok "cloud-auth.sh 全部断言通过"
+	else
+		bad "cloud-auth.sh 有失败断言"
+		printf '%s\\n' "$out" | grep -E 'FAIL|共 ' | sed 's/^/        /'
+	fi
+else
+	skip "缺少 tools/tests/cloud-auth.sh"
+fi
+
 head_ "7e2f. 云端删除不可用时不显示删除按钮（能力判定）"
 if [ -f tools/tests/cloud-del-capability.sh ]; then
 	if out="$(sh tools/tests/cloud-del-capability.sh 2>&1)"; then

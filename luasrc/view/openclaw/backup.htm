@@ -539,26 +539,34 @@ h2.oc-title>a#content{color:inherit;text-decoration:none;min-width:0;
   <div class="oc-sub">第二步：登录百度网盘</div>
   <div id="cl-login-box">
     <div class="oc-hint" id="cl-login-hint">
-      点击下面的按钮获取授权链接，在浏览器里登录百度账号并授权，然后把页面上的授权码粘贴回这里。<br>
-      首次使用会自动接受百度网盘的免责声明（命令行工具在非交互环境下必须显式确认），点按钮即表示同意。
+      点击下面的按钮登录百度网盘：先确认安全须知，再在打开的页面里完成授权，最后回到这里点「我已完成授权」。
     </div>
     <div class="oc-actions">
-      <button id="btn-cl-loginurl" class="oc-btn green" disabled>① 获取授权链接</button>
+      <button id="btn-cl-login" class="oc-btn green" disabled>登录百度网盘</button>
+    </div>
+    <div id="cl-confirm-wrap" class="oc-hint" style="display:none;margin-top:10px;white-space:pre-wrap"></div>
+    <div class="oc-actions" id="cl-confirm-act" style="display:none">
+      <button id="btn-cl-agree">我已阅读，同意并继续</button>
     </div>
     <div id="cl-url-wrap" style="display:none;margin-top:8px">
       <div class="oc-inline">
         <input type="text" id="cl-url" readonly class="oc-addr">
         <button class="oc-copy" data-copy="cl-url" type="button">复制</button>
       </div>
-      <div class="oc-hint">链接 10 分钟内有效</div>
+      <div class="oc-hint" id="cl-url-hint">在打开的页面完成授权后，回到这里点「我已完成授权」。</div>
     </div>
-    <div class="oc-row" style="margin-top:14px">
-      <label for="cl-code">授权码</label>
-      <input type="text" id="cl-code" autocomplete="off" inputmode="latin"
-             spellcheck="false" placeholder="粘贴授权码" maxlength="64">
+    <div class="oc-actions" id="cl-done-act" style="display:none;margin-top:8px">
+      <button id="btn-cl-done" class="oc-btn green">我已完成授权</button>
     </div>
-    <div class="oc-actions">
-      <button id="btn-cl-logincode" disabled>② 提交授权码</button>
+    <div id="cl-legacy-wrap" style="display:none">
+      <div class="oc-row" style="margin-top:14px">
+        <label for="cl-code">授权码</label>
+        <input type="text" id="cl-code" autocomplete="off" inputmode="latin"
+               spellcheck="false" placeholder="粘贴授权码" maxlength="64">
+      </div>
+      <div class="oc-actions">
+        <button id="btn-cl-logincode" disabled>提交授权码</button>
+      </div>
     </div>
     <div id="cl-err2" class="oc-err" style="font-size:12px;margin-top:6px"></div>
   </div>
@@ -912,6 +920,7 @@ var API = {
   cloud_install_bg: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_install_bg")%>',
   cloud_install_poll: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_install_poll")%>',
   cloud_login_url: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_login_url")%>',
+  cloud_login: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_login")%>',
   cloud_login_code: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_login_code")%>',
   cloud_logout: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_logout")%>',
   cloud_upload: '<%=luci.dispatcher.build_url("admin","services","openclaw","api","cloud_upload")%>',
@@ -1705,7 +1714,9 @@ function clRender(){
   $('cl-login-box').style.display   = logged ? 'none' : '';
   $('cl-logged').style.display      = (inst && !broken && logged) ? '' : 'none';
   $('cl-step2-lock').style.display  = (CL.statusKnown && !inst) ? '' : 'none';
-  $('btn-cl-loginurl').disabled     = !inst || broken || CL.busy;
+  $('btn-cl-login').disabled        = !inst || broken || CL.busy;
+  $('btn-cl-agree').disabled        = CL.busy;
+  $('btn-cl-done').disabled         = CL.busy;
   $('btn-cl-logincode').disabled    = !inst || broken || CL.busy;
   $('cl-code').disabled             = !inst || broken || CL.busy;
   $('btn-cl-logout').disabled       = CL.busy;
@@ -1720,15 +1731,15 @@ function clRender(){
         : '正在读取登录状态…';
     } else if (broken){
       loginHint.textContent = clBrokenReason() + '，请重新安装组件。'
-        + '重新安装后再获取授权链接；登录状态与加密口令不会被覆盖。';
+        + '重新安装后再登录；登录状态与加密口令不会被覆盖。';
     } else if (CL.authUncertain){
-      loginHint.textContent = '无法确认登录状态，请重新登录。点击下面的按钮获取授权链接，'
-        + '在浏览器里登录百度账号并授权，然后把页面上的授权码粘贴回这里。';
+      loginHint.textContent = '无法确认登录状态，请重新登录。点击下面的按钮，'
+        + '确认安全须知并在浏览器里完成授权。';
     } else if (!inst){
-      loginHint.textContent = '尚未登录百度账号。请先安装网盘组件，再获取授权链接。';
+      loginHint.textContent = '尚未登录百度账号。请先安装网盘组件，再登录。';
     } else {
-      loginHint.textContent = '尚未登录百度账号。点击下面的按钮获取授权链接，'
-        + '在浏览器里登录百度账号并授权，然后把页面上的授权码粘贴回这里。';
+      loginHint.textContent = '尚未登录百度账号（或授权已失效）。点击下面的按钮登录：'
+        + '确认安全须知 → 在打开的页面完成授权 → 回到这里点「我已完成授权」。';
     }
   }
 
@@ -2448,30 +2459,73 @@ function clCliUpdate(){
 }
 
 // ---------------------------------------------------------------- 第二步：登录
-function clLoginUrl(){
-  var btn = $('btn-cl-loginurl');
-  CL.busy = true;
-  btn.disabled = true;
-  btn.textContent = '正在获取…';
-  clErr('cl-err2', '');
+// bdpan >= 3.9.0 的统一授权入口。一次点击只做一步，后端用 state 告诉页面
+// 走到了哪一步：
+//   authenticated          已登录
+//   confirmation_required  先把 CLI 给的安全须知原文给用户看，等用户点「同意」
+//   authorization_required 给出授权链接；网页授权后回来点「我已完成授权」，
+//                          这一步再调一次（confirm=0）由 CLI 领取凭据
+//   legacy                 老版本组件：授权链接 + 授权码（保留原来的做法）
+// 「同意安全须知」必须是用户明确点出来的：只有那个按钮会发 confirm=1。
+function clLoginReset(){
+  $('cl-confirm-wrap').style.display = 'none';
+  $('cl-confirm-act').style.display  = 'none';
+  $('cl-done-act').style.display     = 'none';
+  $('cl-legacy-wrap').style.display  = 'none';
+}
 
-  post(API.cloud_login_url, {}, function(r){
+function clLogin(confirmed){
+  CL.busy = true;
+  clErr('cl-err2', '');
+  clRender();
+  post(API.cloud_login, { confirm: confirmed ? '1' : '0' }, function(r){
     CL.busy = false;
-    btn.textContent = '① 获取授权链接';
     clRender();
     if (!r || !r.ok){
-      clErr('cl-err2', (r && r.error) || '获取授权链接失败' + clNet(r));
+      clErr('cl-err2', (r && r.error) || '登录失败' + clNet(r));
       return;
     }
-    var u = (r.data && r.data.url) || '';
-    if (!u){
-      clErr('cl-err2', '后端未返回授权链接');
+    var d = r.data || {};
+    var st = String(d.state || '');
+    var msg = (typeof d.message === 'string') ? d.message : '';
+    var u = String(d.url || '');
+    clLoginReset();
+    if (st === 'authenticated'){
+      $('cl-url-wrap').style.display = 'none';
+      clStatus();
       return;
     }
-    // 只读 input 展示 + 新标签打开：百度登录页有 X-Frame-Options，iframe 必然白屏。
-    $('cl-url').value = u;
-    $('cl-url-wrap').style.display = '';
-    try { window.open(u, '_blank', 'noopener'); } catch (e) {}
+    if (st === 'confirmation_required'){
+      // 须知原文只进 textContent，不拼 HTML。
+      $('cl-confirm-wrap').textContent = msg || '请先确认百度网盘的安全须知。';
+      $('cl-confirm-wrap').style.display = '';
+      $('cl-confirm-act').style.display  = '';
+      return;
+    }
+    if (st === 'authorization_required' || st === 'legacy'){
+      // 只打开百度自己的 https 地址；链接来自组件输出，不替它放宽。
+      if (!/^https:\/\/([a-z0-9-]+\.)*baidu\.com\//i.test(u)){
+        clErr('cl-err2', '后端返回的授权链接不是百度网盘地址，已拒绝打开');
+        return;
+      }
+      if (msg){
+        $('cl-confirm-wrap').textContent = msg;
+        $('cl-confirm-wrap').style.display = '';
+      }
+      // 只读 input 展示 + 新标签打开：百度登录页有 X-Frame-Options，iframe 必然白屏。
+      $('cl-url').value = u;
+      $('cl-url-wrap').style.display = '';
+      if (st === 'legacy'){
+        $('cl-url-hint').textContent = '链接 10 分钟内有效。授权后把页面上的授权码粘贴到下面。';
+        $('cl-legacy-wrap').style.display = '';
+      } else {
+        $('cl-url-hint').textContent = '在打开的页面完成授权后，回到这里点「我已完成授权」。';
+        $('cl-done-act').style.display = '';
+      }
+      try { window.open(u, '_blank', 'noopener'); } catch (e) {}
+      return;
+    }
+    clErr('cl-err2', '后端返回了无法识别的登录状态：' + (st || '（空）'));
   });
 }
 
@@ -2482,15 +2536,12 @@ function clLoginCode(){
     return;
   }
   clErr('cl-err2', '');
-  var btn = $('btn-cl-logincode');
   CL.busy = true;
-  btn.disabled = true;
-  btn.textContent = '正在提交…';
-
+  clRender();
   post(API.cloud_login_code, { code: code }, function(r){
     CL.busy = false;
-    btn.textContent = '② 提交授权码';
     if (r && r.ok){
+      clLoginReset();
       $('cl-code').value = '';
       $('cl-url').value = '';
       $('cl-url-wrap').style.display = 'none';
@@ -2511,6 +2562,8 @@ function clLogout(){
     if (r && r.ok){
       clErr('cl-err2b', '');
       clErr('cl-err3', '');
+      clLoginReset();
+      $('cl-url-wrap').style.display = 'none';
       clStatus();
     } else {
       clErr('cl-err2b', '退出登录失败：' + ((r && r.error) || '未知错误') + clNet(r));
@@ -2788,7 +2841,9 @@ $('btn-cl-cli-check').onclick  = clCliCheck;
 $('btn-cl-cli-update').onclick = clCliUpdate;
 // 指定版本输入框只影响「更新组件」按钮的可用性；不在这里发请求。
 $('cl-cli-ver').oninput = function(){ clRender(); };
-$('btn-cl-loginurl').onclick   = clLoginUrl;
+$('btn-cl-login').onclick      = function(){ clLogin(false); };
+$('btn-cl-agree').onclick      = function(){ clLogin(true); };
+$('btn-cl-done').onclick       = function(){ clLogin(false); };
 $('btn-cl-logincode').onclick  = clLoginCode;
 $('btn-cl-logout').onclick     = clLogout;
 $('btn-cl-backup').onclick     = clBackup;
